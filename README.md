@@ -32,7 +32,12 @@ One file, `garden.js`, Node stdlib only — no dependencies.
   (`/repos/{owner}/{repo}/events`). The connector is default-deny and scoped to
   sprites named `hacksgiving-*`; the gateway injects the stored credential, so
   **no token ever lives in this code or on the Sprite's disk**. The agent is
-  read-only on the six plot repos.
+  read-only on the six plot repos. Two accuracy notes: the events feed is
+  lossy (it missed the newest push on several repos and returned nothing at
+  all for one), so last-activity is `max(events, pushed_at)` and any push
+  the feed missed is caught once via the commits API — never double-counted.
+  A dead plant stays dead until its checkpoint revive; a revive also resets
+  the quiet clock, or the next poll would un-revive it.
 - **The gardener writes its log with OpenRouter**, also through the Sprites
   gateway, in a warm Thanksgiving-host voice. It tries the free models in
   order — `google/gemma-4-26b-a4b-it:free`, `google/gemma-4-31b-it:free`,
@@ -44,7 +49,11 @@ One file, `garden.js`, Node stdlib only — no dependencies.
   so the garden remembers every push, wilt, and death across sleeps.
 - **Serves the garden on port 8080** — SVG plants, growth bars, wilt status,
   and the gardener's log. A Sprite checkpoint is the revive mechanism: the
-  gardener's one revive per plant restores it from the checkpoint.
+  gardener's one revive per plant restores it from the checkpoint. The public
+  endpoints are rate-limited (`POST /api/poll` at most once a minute, one
+  revive attempt a minute per plant) so a stranger cannot spam the gateways
+  into rate limits; the daily snapshot is already once-a-day by date.
+  Gardener log text is HTML-escaped before rendering.
 - **Files one daily snapshot issue** into this repo — its only write.
 
 ## Run it
@@ -57,6 +66,9 @@ On a Sprite, the same file runs from `~/commit-garden/` with the garden's
 database at `data/garden.db`. Make the URL public only when the garden is
 working: `sprite url update --auth public`. Snapshot a working garden with
 `sprite checkpoint create` — that checkpoint is what a revive restores from.
+Restart after a sleep with `cd ~/commit-garden && nohup ./run.sh > garden.log 2>&1 &`
+(the database survives on the persistent disk, and seen events are never
+counted twice).
 
 ## Endpoints
 
