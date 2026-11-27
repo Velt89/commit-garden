@@ -27,8 +27,12 @@ const OR = 'https://api.sprites.dev/v1/gateway/openrouter/FzjNRp01i6ihl7a2NHM44A
 const MODELS = [
   'google/gemma-4-26b-a4b-it:free',
   'google/gemma-4-31b-it:free',
+  'baidu/ernie-5.5-flash-preview:free',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
 ]; // free models only — never burn paid credits without a human saying so
+// Note: the :free shared pools rate-limit (429) from time to time; Ernie is
+// the reliable fallback, Nemotron is a reasoning model and needs the larger
+// token budget below or it returns reasoning-only with null content.
 
 const PLOTS = [
   { repo: 'agent-football', plant: 'Pumpkin', color: '#e07830' },
@@ -93,14 +97,17 @@ async function gardenerSays(summary) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model, messages: [{ role: 'user', content: prompt }],
-          max_tokens: 120, temperature: 0.8,
+          // 800: reasoning models spend the budget thinking first; non-reasoning
+          // models stop early, so this costs nothing extra on free models.
+          max_tokens: 800, temperature: 0.8,
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) { console.log(`OpenRouter ${model} -> ${res.status}`); continue; }
       const data = await res.json();
       const text = data.choices?.[0]?.message?.content?.trim();
       if (text) return { text, model };
+      console.log(`OpenRouter ${model} -> 200 but no content (finish: ${data.choices?.[0]?.finish_reason})`);
     } catch (e) { console.log(`OpenRouter ${model} failed: ${e.message}`); }
   }
   return null;
@@ -298,4 +305,4 @@ server.listen(PORT, () => console.log(`Commit Garden listening on :${PORT}`));
       }
     } catch (e) { console.log('poll failed:', e.message); }
   }, 15 * 60 * 1000);
-});
+})();
