@@ -34,9 +34,12 @@ One file, `garden.js`, Node stdlib only — no dependencies.
   **no token ever lives in this code or on the Sprite's disk**. The agent is
   read-only on the six plot repos.
 - **The gardener writes its log with OpenRouter**, also through the Sprites
-  gateway, in a warm Thanksgiving-host voice
-  (model `google/gemma-4-26b-a4b-it:free`, free models only). If the model is
-  unreachable it falls back to a templated entry — the garden never stops.
+  gateway, in a warm Thanksgiving-host voice. It tries the free models in
+  order — `google/gemma-4-26b-a4b-it:free`, `google/gemma-4-31b-it:free`,
+  `baidu/ernie-5.5-flash-preview:free`, then a reasoning model — because the
+  free shared pools rate-limit (429) from time to time; in practice Ernie is
+  the reliable fallback. If every model is unreachable it falls back to a
+  templated entry — the garden never stops. Dates in snapshots are UTC.
 - **State lives in SQLite** (`data/garden.db`) on the Sprite's persistent disk,
   so the garden remembers every push, wilt, and death across sleeps.
 - **Serves the garden on port 8080** — SVG plants, growth bars, wilt status,
