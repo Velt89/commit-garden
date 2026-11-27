@@ -303,12 +303,31 @@ async function revive(repo){ await fetch('/api/revive?repo='+repo,{method:'POST'
 load(); setInterval(load, 60000);
 </script></body></html>`;
 
+// Sprites sleep when idle and their timers pause while asleep, so the
+// 15-minute loop alone can go stale for hours overnight. Any visit therefore
+// triggers a background catch-up poll (and snapshot check) if the last poll
+// is over 15 minutes old; the response is not blocked on it, and the page
+// re-loads itself every 60 seconds anyway.
+function maybePoll() {
+  const last = getMeta('last_poll');
+  if (!last || pollRunning) return;
+  if (Date.now() - Date.parse(last) > 15 * 60 * 1000) {
+    console.log('stale garden (last poll ' + last + ') — catching up in the background');
+    pollOnce().then(async () => {
+      const today = new Date().toISOString().slice(0, 10);
+      if (getMeta('last_snapshot_date') !== today) {
+        try { await fileSnapshot(); } catch (e) { console.log('snapshot failed:', e.message); }
+      }
+    }).catch(e => console.log('stale poll failed:', e.message));
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   try {
-    if (url.pathname === '/' ) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(HTML); }
+    if (url.pathname === '/' ) { maybePoll(); res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(HTML); }
     else if (url.pathname === '/health') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true })); }
-    else if (url.pathname === '/api/state') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(stateJson())); }
+    else if (url.pathname === '/api/state') { maybePoll(); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(stateJson())); }
     else if (url.pathname === '/api/poll' && req.method === 'POST') {
       // Public endpoint: at most one manual poll a minute, so a stranger
       // cannot spam the GitHub gateway (and the OpenRouter fallback) into
