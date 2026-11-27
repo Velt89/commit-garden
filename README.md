@@ -49,11 +49,14 @@ One file, `garden.js`, Node stdlib only — no dependencies.
   so the garden remembers every push, wilt, and death across sleeps.
 - **Serves the garden on port 8080** — SVG plants, growth bars, wilt status,
   and the gardener's log. A Sprite checkpoint is the revive mechanism: the
-  gardener's one revive per plant restores it from the checkpoint. The public
-  endpoints are rate-limited (`POST /api/poll` at most once a minute, one
-  revive attempt a minute per plant) so a stranger cannot spam the gateways
-  into rate limits; the daily snapshot is already once-a-day by date.
-  Gardener log text is HTML-escaped before rendering.
+  gardener's one revive per plant restores it from the checkpoint. Sprites
+  sleep when idle and their timers pause while asleep, so the 15-minute loop
+  alone can go stale overnight — any visit to `/` or `/api/state` therefore
+  triggers a background catch-up poll if the last poll is over 15 minutes
+  old. The public endpoints are rate-limited (`POST /api/poll` at most once
+  a minute, one revive attempt a minute per plant) so a stranger cannot spam
+  the gateways into rate limits; the daily snapshot is already once-a-day by
+  date. Gardener log text is HTML-escaped before rendering.
 - **Files one daily snapshot issue** into this repo — its only write.
 
 ## Run it
