@@ -71,6 +71,9 @@ const getMeta = (k) => db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.
 const setMeta = (k, v) => db.prepare('INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v));
 const nowIso = () => new Date().toISOString();
 const daysSince = (iso) => iso ? (Date.now() - Date.parse(iso)) / 86400000 : Infinity;
+let pollRunning = false; // one poll at a time: overlapping polls could double-count
+let lastManualPollAt = 0; // /api/poll rate limit (1/min); the 15-min loop is unaffected
+const reviveCooldown = new Map(); // repo -> epoch ms of last revive attempt
 
 function logEntry(repo, kind, text, source = 'template') {
   db.prepare('INSERT INTO log (created_at, repo, kind, text, source) VALUES (?,?,?,?,?)')
@@ -120,6 +123,9 @@ function statusFor(days) {
 }
 
 async function pollOnce() {
+  if (pollRunning) { console.log('poll already running, skipping'); return []; }
+  pollRunning = true;
+  try {
   const started = nowIso();
   const changes = [];
   for (const plot of PLOTS) {
@@ -132,16 +138,48 @@ async function pollOnce() {
       let growth = row.growth;
       let lastActivity = row.last_activity;
       let commits = row.commits, prs = row.prs_merged, issues = row.issues_closed;
+      let maxPushTime = '';
       for (const e of fresh) {
         db.prepare('INSERT OR IGNORE INTO seen_events VALUES (?,?,?)').run(e.id, plot.repo, e.created_at);
         if (e.created_at > (lastActivity || '')) lastActivity = e.created_at;
-        if (e.type === 'PushEvent') { growth = Math.min(100, growth + 10); commits += e.payload?.size || 1; changes.push(`${plot.plant} watered (+10) by a push`); }
+        if (e.type === 'PushEvent') { if (e.created_at > maxPushTime) maxPushTime = e.created_at; growth = Math.min(100, growth + 10); commits += e.payload?.size || 1; changes.push(`${plot.plant} watered (+10) by a push`); }
         else if (e.type === 'PullRequestEvent' && e.payload?.action === 'closed' && e.payload?.pull_request?.merged) { growth = Math.min(100, growth + 25); prs += 1; changes.push(`${plot.plant} bloomed (+25) — a pull request merged`); }
         else if (e.type === 'IssuesEvent' && e.payload?.action === 'closed') { growth = Math.min(100, growth + 15); issues += 1; changes.push(`${plot.plant} harvested (+15) — an issue closed`); }
         else if (e.type === 'WatchEvent' && e.payload?.action === 'started') { growth = Math.min(100, growth + 5); changes.push(`${plot.plant} caught some sunlight (+5) — a new star`); }
       }
-      if (!lastActivity && info.pushed_at) lastActivity = info.pushed_at;
-      const status = statusFor(daysSince(lastActivity));
+      // pushed_at is authoritative for "last activity": the events feed is
+      // lossy (it missed the newest push on football, fateborn and mech, and
+      // returned nothing at all for daily-quest), so last_activity must never
+      // be older than pushed_at.
+      if (info.pushed_at && info.pushed_at > (lastActivity || '')) lastActivity = info.pushed_at;
+      // Commits-API fallback: a push the events feed missed still counts
+      // once (+10). Only commits newer than both the stored last_activity
+      // and the newest fresh PushEvent count, so this can never double-count.
+      try {
+        const since = row.last_activity || new Date(Date.now() - 3 * 86400000).toISOString();
+        const commitsList = await gh(`/repos/${OWNER}/${plot.repo}/commits?since=${encodeURIComponent(since)}&per_page=100`);
+        const list = Array.isArray(commitsList) ? commitsList : [];
+        const missed = list.filter(c => {
+          const d = c.commit?.committer?.date || '';
+          return d > (row.last_activity || '') && d > maxPushTime;
+        });
+        if (missed.length) {
+          growth = Math.min(100, growth + 10);
+          commits += missed.length;
+          const newest = missed.map(c => c.commit.committer.date).sort().pop();
+          if (newest && newest > (lastActivity || '')) lastActivity = newest;
+          changes.push(`${plot.plant} watered (+10) by a push the events feed missed`);
+        }
+      } catch (e) { console.log(`commits fallback ${plot.repo} failed: ${e.message}`); }
+      // Death is terminal until a revive: a push after death does not
+      // resurrect the plant on its own. A plant never seen stays as-is.
+      let status = row.status;
+      if (lastActivity) {
+        status = row.status === 'dead' ? 'dead' : statusFor(daysSince(lastActivity));
+        if (row.status === 'dead' && fresh.some(e => e.type === 'PushEvent')) {
+          changes.push(`${plot.plant} got a push, but it is dead — it needs its checkpoint revive`);
+        }
+      }
       if (status !== row.status) {
         if (status === 'wilted') changes.push(`${plot.plant} is wilting — ${daysSince(lastActivity).toFixed(1)} days without a visit`);
         if (status === 'dead') changes.push(`${plot.plant} has died after ${daysSince(lastActivity).toFixed(1)} quiet days`);
@@ -158,13 +196,17 @@ async function pollOnce() {
     await new Promise(r => setTimeout(r, 300)); // sequential, gentle on the gateway
   }
   setMeta('last_poll', started);
-  if (changes.length) {
-    const summary = changes.slice(0, 8).join('; ');
+  // A round that only failed to reach GitHub is not news: don't spend an
+  // OpenRouter call (and a log line) on it.
+  const realChanges = changes.filter(c => !c.includes('could not be checked'));
+  if (realChanges.length) {
+    const summary = realChanges.slice(0, 8).join('; ');
     const said = await gardenerSays(summary);
     if (said) logEntry(null, 'gardener', said.text, `openrouter:${said.model}`);
     else logEntry(null, 'gardener', `Welcome back to the table. ${summary}.`, 'template');
   }
   return changes;
+  } finally { pollRunning = false; }
 }
 
 async function fileSnapshot() {
@@ -240,6 +282,7 @@ function plantSVG(p){
   const fruit = p.status==='dead' ? '' : '<circle cx="60" cy="'+(150-h)+'" r="16" fill="'+col+'"/><circle cx="84" cy="'+(158-h)+'" r="12" fill="'+col+'"/>';
   return '<svg width="120" height="170" viewBox="0 0 120 170"><rect x="35" y="140" width="50" height="26" rx="4" fill="#b08954"/><path d="M60 140 L60 '+(150-h)+'" stroke="'+(p.status==='dead'?'#888':'#5a7d3c')+'" stroke-width="5" fill="none"/><ellipse cx="45" cy="'+(150-h*0.6)+'" rx="14" ry="7" fill="'+(p.status==='dead'?'#aaa':'#7ba05b')+'" transform="rotate(-30 45 '+(150-h*0.6)+')"/><ellipse cx="78" cy="'+(150-h*0.5)+'" rx="14" ry="7" fill="'+(p.status==='dead'?'#aaa':'#7ba05b')+'" transform="rotate(25 78 '+(150-h*0.5)+')"/>'+fruit+'</svg>';
 }
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function load(){
   const s = await (await fetch('/api/state')).json();
   document.getElementById('checked').textContent = 'Last tended: ' + (s.last_poll || 'never');
@@ -253,7 +296,7 @@ async function load(){
     + (p.revives_used?'<div>Revives used: '+p.revives_used+'/1</div>':'')
     + ((p.status==='wilted'||p.status==='dead') && !p.revives_used ? '<p><button onclick="revive(\\''+p.repo+'\\')">Revive from checkpoint</button></p>':'')
     + '</div>').join('');
-  document.getElementById('log').innerHTML = s.log.map(l => '<li><small>'+l.created_at.slice(0,16).replace('T',' ')+' — '+l.source+'</small><br>'+l.text+'</li>').join('') || '<li>The gardener has not spoken yet.</li>';
+  document.getElementById('log').innerHTML = s.log.map(l => '<li><small>'+l.created_at.slice(0,16).replace('T',' ')+' — '+esc(l.source)+'</small><br>'+esc(l.text)+'</li>').join('') || '<li>The gardener has not spoken yet.</li>';
 }
 async function poll(){ await fetch('/api/poll',{method:'POST'}); load(); }
 async function revive(repo){ await fetch('/api/revive?repo='+repo,{method:'POST'}); load(); }
@@ -267,6 +310,12 @@ const server = http.createServer(async (req, res) => {
     else if (url.pathname === '/health') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true })); }
     else if (url.pathname === '/api/state') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(stateJson())); }
     else if (url.pathname === '/api/poll' && req.method === 'POST') {
+      // Public endpoint: at most one manual poll a minute, so a stranger
+      // cannot spam the GitHub gateway (and the OpenRouter fallback) into
+      // rate limits. The 15-minute loop is unaffected.
+      if (pollRunning) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: 'a poll is already running' })); return; }
+      if (Date.now() - lastManualPollAt < 60000) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: 'poll cooling down, try again in a minute' })); return; }
+      lastManualPollAt = Date.now();
       const changes = await pollOnce();
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true, changes }));
     }
@@ -278,9 +327,17 @@ const server = http.createServer(async (req, res) => {
       const repo = url.searchParams.get('repo');
       const row = db.prepare('SELECT * FROM plants WHERE repo=?').get(repo);
       if (!row) { res.writeHead(404); res.end('unknown plot'); return; }
+      // One revive attempt a minute per plant, on top of the one-revive-per-
+      // plant rule: a stranger can still spend a revive (the demo button is
+      // public by design), but cannot hammer the endpoint.
+      const lastRev = reviveCooldown.get(repo) || 0;
+      if (Date.now() - lastRev < 60000) { res.writeHead(429); res.end('revive cooling down, try again in a minute'); return; }
+      reviveCooldown.set(repo, Date.now());
       if (row.status === 'healthy') { res.writeHead(400); res.end('already healthy'); return; }
       if (row.revives_used >= 1) { res.writeHead(400); res.end('no revives left — the checkpoint was already spent'); return; }
-      db.prepare(`UPDATE plants SET status='healthy', growth=50, revives_used=revives_used+1, updated_at=? WHERE repo=?`).run(nowIso(), repo);
+      // A revive must also reset the quiet clock, or the next poll recomputes
+      // wilted/dead from the stale last_activity and undoes the revive.
+      db.prepare(`UPDATE plants SET status='healthy', growth=50, last_activity=?, revives_used=revives_used+1, updated_at=? WHERE repo=?`).run(nowIso(), nowIso(), repo);
       logEntry(repo, 'revive', `The ${row.plant} was brought back from the checkpoint — one revive spent, and it is blooming again. Welcome home.`, 'template');
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true, repo }));
     }
